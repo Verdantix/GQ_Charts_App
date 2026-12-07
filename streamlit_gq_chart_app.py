@@ -27,6 +27,7 @@ import matplotlib.patches as patches
 from matplotlib.lines import Line2D
 import numpy as np
 import os
+import re
 import tempfile
 import zipfile
 from io import BytesIO
@@ -90,8 +91,8 @@ def sentence_case_criteria(criteria):
     acronyms = {'API', 'APIs', 'UI', 'UX', 'AI', 'ML', 'IT', 'CRM', 'ERP', 'ROI', 'KPI', 'SaaS', 'IoT', 'SDK', 'REST'}
 
     def is_mixed_case(w):
-        # A capital after the first letter marks a deliberate spelling (GraphRAG, NoSQL, iPhone)
-        return any(c.isupper() for c in w[1:])
+        # A capital after the first letter of a letter run marks a deliberate spelling (GraphRAG, NoSQL)
+        return any(any(c.isupper() for c in r[1:]) and not r.isupper() for r in re.findall(r'[A-Za-z]+', w))
 
     for i, word in enumerate(words):
         # Check if word contains hyphens (e.g., "AI-First")
