@@ -27,6 +27,7 @@ import matplotlib.patches as patches
 from matplotlib.lines import Line2D
 import numpy as np
 import os
+import re
 import tempfile
 import zipfile
 from io import BytesIO
@@ -89,6 +90,10 @@ def sentence_case_criteria(criteria):
     # Common acronyms to preserve
     acronyms = {'API', 'APIs', 'UI', 'UX', 'AI', 'ML', 'IT', 'CRM', 'ERP', 'ROI', 'KPI', 'SaaS', 'IoT', 'SDK', 'REST'}
 
+    def is_mixed_case(w):
+        # A capital after the first letter of a letter run marks a deliberate spelling (GraphRAG, NoSQL)
+        return any(any(c.isupper() for c in r[1:]) and not r.isupper() for r in re.findall(r'[A-Za-z]+', w))
+
     for i, word in enumerate(words):
         # Check if word contains hyphens (e.g., "AI-First")
         if '-' in word:
@@ -96,14 +101,14 @@ def sentence_case_criteria(criteria):
             parts = word.split('-')
             processed_parts = []
             for j, part in enumerate(parts):
-                if part.isupper() or (len(part) <= 3 and part.isalpha()) or part in acronyms:
+                if part.isupper() or (len(part) <= 3 and part.isalpha()) or part in acronyms or is_mixed_case(part):
                     processed_parts.append(part)  # Keep acronyms as-is
                 else:
                     # Apply lowercase to non-acronyms in hyphenated words
                     processed_parts.append(part.lower())
             processed_words.append('-'.join(processed_parts))
         # Check if word is likely an acronym (all caps, 2-3 letters, or in our acronym list)
-        elif word.isupper() or (len(word) <= 3 and word.isalpha()) or word in acronyms:
+        elif word.isupper() or (len(word) <= 3 and word.isalpha()) or word in acronyms or is_mixed_case(word):
             processed_words.append(word)  # Keep acronyms as-is
         else:
             # Apply sentence case to non-acronyms (first letter only if it's the first word)
@@ -189,6 +194,12 @@ class StreamlitGQGenerator:
                 # Strip whitespace from string columns
                 for col in ['vendor', 'criteria', 'axis']:
                     self.data[col] = self.data[col].astype(str).str.strip()
+                # Optional 'label' column: exact chart text for a criterion
+                for col in self.data.columns:
+                    if col.strip().lower() == 'label':
+                        self.data.rename(columns={col: 'label'}, inplace=True)
+                        self.data['label'] = self.data['label'].fillna('').astype(str).str.strip()
+                        break
                 # Extract non-participation vendors
                 self._extract_non_participation_vendors(uploaded_file)
                 return True, "Data loaded successfully!"
@@ -204,6 +215,12 @@ class StreamlitGQGenerator:
                     else:
                         raise ValueError(f"Required column '{req}' not found in file columns: {self.data.columns.tolist()}")
                 id_vars = [id_var_map[req] for req in required_id_vars]
+                # Optional 'label' column is an id column, not a vendor
+                for col in self.data.columns:
+                    if col.strip().lower() == 'label':
+                        id_var_map['label'] = col
+                        id_vars.append(col)
+                        break
                 vendor_columns = [col for col in self.data.columns if col not in id_vars]
                 if vendor_columns:
                     # Filter out vendor columns that would result in '0' or 'Unnamed:' values
@@ -222,6 +239,9 @@ class StreamlitGQGenerator:
                     melted.rename(columns={id_var_map['criteria']: 'criteria',
                                            id_var_map['axis']: 'axis',
                                            id_var_map['year']: 'year'}, inplace=True)
+                    if 'label' in id_var_map:
+                        melted.rename(columns={id_var_map['label']: 'label'}, inplace=True)
+                        melted['label'] = melted['label'].fillna('').astype(str).str.strip()
                     # Filter out rows where vendor is '0' or 'Unnamed:' (phantom rows from Excel)
                     melted = melted[(melted['vendor'] != '0') & (~melted['vendor'].str.startswith('Unnamed:', na=False))]
                     self.data = melted
@@ -270,7 +290,7 @@ class StreamlitGQGenerator:
                 if pd.notna(vendor_name) and isinstance(vendor_name, str):
                     vendor_name = vendor_name.strip()
                     # Skip non-vendor columns
-                    if vendor_name.lower() in ['year', 'axis', 'criteria', 'average', 'nan', '']:
+                    if vendor_name.lower() in ['year', 'axis', 'criteria', 'label', 'average', 'nan', '']:
                         continue
                     # Check if flag is 1
                     try:
@@ -322,6 +342,13 @@ class StreamlitGQGenerator:
         combinations.sort(key=lambda x: (x['vendor'], x['year']))
         return combinations
     
+    def _criteria_label(self, criteria_data):
+        """Return the file's chart label for a criterion, or '' when none is set"""
+        if 'label' not in criteria_data.columns:
+            return ''
+        labels = [l for l in criteria_data['label'] if l]
+        return labels[0] if labels else ''
+
     def process_axis_data(self, data, axis_types, selected_vendor, swap_out=None, swap_in=None):
         """Process data for capabilities or momentum, with optional swap for tie-breaking"""
         # Case-insensitive axis matching, handle NA values
@@ -338,6 +365,7 @@ class StreamlitGQGenerator:
             if all_scores:
                 criteria_stats.append({
                     'criteria': criteria,
+                    'label': self._criteria_label(criteria_data),
                     'vendor_score': vendor_score,
                     'min_score': min(all_scores),
                     'max_score': max(all_scores),
@@ -382,6 +410,7 @@ class StreamlitGQGenerator:
             if all_scores:
                 criteria_stats.append({
                     'criteria': criteria,
+                    'label': self._criteria_label(criteria_data),
                     'vendor_score': vendor_score,
                     'min_score': min(all_scores),
                     'max_score': max(all_scores),
@@ -544,10 +573,15 @@ class StreamlitGQGenerator:
         # Y-axis labels
         y_labels = []
         for item in data:
-            criteria = item['criteria'].strip()
-            if criteria:
-                criteria = sentence_case_criteria(criteria)
-            criteria = criteria.replace(' and ', ' & ')
+            label = item.get('label', '')
+            if label:
+                # A label from the file is shown exactly as written
+                criteria = label
+            else:
+                criteria = item['criteria'].strip()
+                if criteria:
+                    criteria = sentence_case_criteria(criteria)
+                criteria = criteria.replace(' and ', ' & ')
             if len(criteria) > 20:
                 words = criteria.split(' ')
                 lines = []
@@ -692,6 +726,7 @@ def main():
             })
             st.dataframe(sample_data_wide, use_container_width=True)
             st.caption("Wide format: 'criteria', 'axis', 'year' columns plus one or more vendor columns. The app will automatically convert this format.")
+            st.caption("Optional: a 'Label' column sets the exact chart text for a criterion, shown as written. Leave it blank to use the criteria name.")
     
     # Main content area
     if st.session_state.data_loaded:
